@@ -16,6 +16,11 @@ from pydantic import BaseModel
 from db import get_conn, init_db
 
 GOOGLE_CLIENT_ID = os.environ["GOOGLE_CLIENT_ID"]
+ALLOWED_EMAILS = {
+    email.strip().lower()
+    for email in os.environ.get("ALLOWED_EMAILS", "").split(",")
+    if email.strip()
+}
 
 
 @asynccontextmanager
@@ -37,15 +42,22 @@ def get_current_user(authorization: str = Header(None)) -> str:
         idinfo = id_token.verify_oauth2_token(
             token, google_requests.Request(), GOOGLE_CLIENT_ID
         )
-        return idinfo["sub"]
     except Exception:
         raise HTTPException(status_code=401, detail="Invalid or expired Google token")
 
+    email = (idinfo.get("email") or "").lower()
+    email_verified = idinfo.get("email_verified", False)
 
-def verify_calendar_owner(cur, calendar_id: UUID, user_id: str):
+    if not email_verified or email not in ALLOWED_EMAILS:
+        raise HTTPException(status_code=403, detail="Access denied: email not authorized")
+
+    return email
+
+
+def verify_calendar_exists(cur, calendar_id: UUID):
     cur.execute(
-        "SELECT id FROM calendars WHERE id = %s AND user_id = %s",
-        (str(calendar_id), user_id),
+        "SELECT id FROM calendars WHERE id = %s",
+        (str(calendar_id),),
     )
     if not cur.fetchone():
         raise HTTPException(status_code=404, detail="Calendar not found")
@@ -73,27 +85,25 @@ def get_config():
     return {"google_client_id": GOOGLE_CLIENT_ID}
 
 
-# --- Calendar Endpoints ---
+# --- Calendar Endpoints (Shared across allowed emails) ---
 
 @app.get("/api/calendars")
-def list_calendars(user_id: str = Depends(get_current_user)):
+def list_calendars(_user_email: str = Depends(get_current_user)):
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
                 SELECT id, name, created_at
                 FROM calendars
-                WHERE user_id = %s
                 ORDER BY created_at DESC
-                """,
-                (user_id,),
+                """
             )
             return cur.fetchall()
 
 
 @app.post("/api/calendars")
 def create_calendar(
-    payload: CreateCalendarRequest, user_id: str = Depends(get_current_user)
+    payload: CreateCalendarRequest, user_email: str = Depends(get_current_user)
 ):
     end_date = payload.start_date + relativedelta(months=9)
     rows = []
@@ -113,7 +123,7 @@ def create_calendar(
                 VALUES (%s, %s)
                 RETURNING id, name, created_at
                 """,
-                (user_id, payload.name.strip() or "My Rota"),
+                (user_email, payload.name.strip() or "My Rota"),
             )
             cal = cur.fetchone()
             cal_id = str(cal["id"])
@@ -130,10 +140,10 @@ def create_calendar(
 
 
 @app.delete("/api/calendars/{calendar_id}")
-def delete_calendar(calendar_id: UUID, user_id: str = Depends(get_current_user)):
+def delete_calendar(calendar_id: UUID, _user_email: str = Depends(get_current_user)):
     with get_conn() as conn:
         with conn.cursor() as cur:
-            verify_calendar_owner(cur, calendar_id, user_id)
+            verify_calendar_exists(cur, calendar_id)
             cur.execute("DELETE FROM calendars WHERE id = %s", (str(calendar_id),))
         conn.commit()
     return {"ok": True}
@@ -141,11 +151,11 @@ def delete_calendar(calendar_id: UUID, user_id: str = Depends(get_current_user))
 
 @app.get("/api/calendars/{calendar_id}/days")
 def get_calendar_days(
-    calendar_id: UUID, user_id: str = Depends(get_current_user)
+    calendar_id: UUID, _user_email: str = Depends(get_current_user)
 ) -> Dict[str, bool]:
     with get_conn() as conn:
         with conn.cursor() as cur:
-            verify_calendar_owner(cur, calendar_id, user_id)
+            verify_calendar_exists(cur, calendar_id)
             cur.execute(
                 """
                 SELECT day_date, is_working
@@ -163,11 +173,11 @@ def set_day(
     calendar_id: UUID,
     day_date: date,
     payload: ToggleDayRequest,
-    user_id: str = Depends(get_current_user),
+    _user_email: str = Depends(get_current_user),
 ):
     with get_conn() as conn:
         with conn.cursor() as cur:
-            verify_calendar_owner(cur, calendar_id, user_id)
+            verify_calendar_exists(cur, calendar_id)
             cur.execute(
                 """
                 INSERT INTO calendar_days (calendar_id, day_date, is_working)
@@ -185,18 +195,16 @@ def set_day(
 def resume_rota(
     calendar_id: UUID,
     payload: ResumeRotaRequest,
-    user_id: str = Depends(get_current_user),
+    _user_email: str = Depends(get_current_user),
 ):
     anchor = payload.last_working_date
     end_date = anchor + relativedelta(months=9)
 
-    # Ensure the anchor day itself is marked working
     rows = [(str(calendar_id), anchor, True)]
 
     current = anchor + timedelta(days=1)
     offset = 0
     while current <= end_date:
-        # First 4 days after anchor are OFF (0,1,2,3), next 4 are ON (4,5,6,7)
         is_working = (offset % 8) >= 4
         rows.append((str(calendar_id), current, is_working))
         current += timedelta(days=1)
@@ -204,8 +212,7 @@ def resume_rota(
 
     with get_conn() as conn:
         with conn.cursor() as cur:
-            verify_calendar_owner(cur, calendar_id, user_id)
-            # Clear stale tail dates beyond the new 9-month horizon
+            verify_calendar_exists(cur, calendar_id)
             cur.execute(
                 """
                 DELETE FROM calendar_days
